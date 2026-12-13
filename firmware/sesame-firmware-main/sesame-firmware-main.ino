@@ -3,7 +3,8 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Wire.h>
-#include <ESP32Servo.h>
+#include <esp_system.h>
+#include <Adafruit_PWMServoDriver.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "face-bitmaps.h"
@@ -22,6 +23,26 @@
 #define NETWORK_PASS ""  // Your WiFi password
 #define ENABLE_NETWORK_MODE false  // Set to true to enable network connection attempts
 
+// Limit WiFi transmit power. Many small ESP32-C6/C3 boards brown out (and
+// reset in a loop) from the current spike when the radio starts at full power.
+// Set to false to use the default (maximum) transmit power.
+#define LIMIT_WIFI_TX_POWER true
+#define WIFI_TX_POWER_LEVEL WIFI_POWER_8_5dBm
+
+// Seeed XIAO ESP32-C6 antenna RF switch: GPIO3 powers the switch (LOW = on)
+// and GPIO14 picks the antenna (LOW = built-in, HIGH = external U.FL).
+// The "XIAO_ESP32C6" board definition already does this; doing it here too
+// keeps WiFi working if a generic ESP32-C6 board was selected in the IDE.
+// Set to false on any non-XIAO board.
+#define XIAO_C6_RF_SWITCH true
+#define XIAO_C6_RF_SWITCH_ENABLE_PIN 3
+#define XIAO_C6_ANTENNA_SELECT_PIN 14
+
+// Boot diagnostics: wait briefly so the USB serial monitor can attach, then
+// print the reset reason and each setup step.
+#define BOOT_DEBUG true
+#define BOOT_DEBUG_DELAY_MS 3000
+
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
@@ -36,9 +57,15 @@
 //#define I2C_SDA 21
 //#define I2C_SCL 22
 
-// I2C Pins for S2 Mini Board
-#define I2C_SDA 33
-#define I2C_SCL 35
+// I2C Pins for XIAO ESP32-C6 + PCA9685 servo board (GPIO1 = D1, GPIO2 = D2)
+#define I2C_SDA 1
+#define I2C_SCL 2
+
+// PCA9685 servo driver (default address 0x40, no address jumpers bridged)
+#define PCA9685_I2C_ADDR 0x40
+#define SERVO_PWM_FREQ 50
+#define SERVO_MIN_US 732   // pulse width for 0 degrees
+#define SERVO_MAX_US 2929  // pulse width for 180 degrees
 
 
 // DNS Server for Captive Portal
@@ -46,6 +73,8 @@ DNSServer dnsServer;
 const byte DNS_PORT = 53;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+Adafruit_PWMServoDriver pwm(PCA9685_I2C_ADDR, Wire);
+bool oledPresent = false;  // set at boot; screen updates are skipped without an OLED
 WebServer server(80);
 
 // Global state for animations
@@ -97,7 +126,9 @@ const uint32_t WIFI_SETUP_START_DELAY_MS = 300;  // let the HTTP response flush 
 // Pin numbers are coorisponding to the ESP32 GPIO pins and may differ based on which board you use.
 // If you are using a different board, please adjust the servoPins array accordingly.
 // ======================================================================
-Servo servos[8];
+// With the PCA9685 build, servos are driven over I2C and servoPins is unused.
+// Servo index i maps to PCA9685 output channel servoChannels[i].
+const uint8_t servoChannels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 // Sesame Distro Board V3.2 Pinout (Current)
 // (Also applies to old revs V3.1/V3.0 [non-functional/experimental] if you already own one)
 //const int servoPins[8] = {4, 5, 6, 7, 10, 11, 12, 13};
@@ -109,7 +140,7 @@ Servo servos[8];
 //const int servoPins[8] = {15, 2, 23, 19, 4, 16, 17, 18};
 
 // Lolin S2 Mini Pinout
-const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
+//const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
 
 // Subtrim values for each servo (offset in degrees)
 int8_t servoSubtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -650,15 +681,54 @@ void handleNotFound() {
   handleRoot();
 }
 
+const char* resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "POWERON";
+    case ESP_RST_EXT:      return "EXTERNAL";
+    case ESP_RST_SW:       return "SOFTWARE";
+    case ESP_RST_PANIC:    return "PANIC (crash)";
+    case ESP_RST_INT_WDT:  return "INTERRUPT WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK WATCHDOG";
+    case ESP_RST_WDT:      return "OTHER WATCHDOG";
+    case ESP_RST_DEEPSLEEP:return "DEEP SLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (power supply dipped)";
+    case ESP_RST_SDIO:     return "SDIO";
+    default:               return "OTHER (e.g. USB/JTAG reset after upload)";
+  }
+}
+
+void bootStep(const char* msg) {
+#if BOOT_DEBUG
+  Serial.print(F("[boot] "));
+  Serial.println(msg);
+  Serial.flush();
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
+#if BOOT_DEBUG
+  delay(BOOT_DEBUG_DELAY_MS);
+  Serial.print(F("[boot] Reset reason: "));
+  Serial.print(resetReasonName(esp_reset_reason()));
+  Serial.print(F(" (code "));
+  Serial.print((int)esp_reset_reason());
+  Serial.println(F(")"));
+#endif
   randomSeed(micros());
   
   // I2C Init for ESP32
+  bootStep("I2C init");
   Wire.begin(I2C_SDA, I2C_SCL);
 
-  // OLED Init
-  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
+  // OLED Init (shares the I2C bus with the PCA9685)
+  bootStep("OLED init");
+  Wire.beginTransmission(OLED_I2C_ADDR);
+  oledPresent = (Wire.endTransmission() == 0);
+  if (!oledPresent) {
+    Serial.println(F("OLED not found on I2C bus - running without a display."));
+  }
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, true, false)) {
     Serial.println(F("SSD1306 allocation failed."));
     while (1);
   }
@@ -668,12 +738,19 @@ void setup() {
   display.setTextSize(1);
   display.setCursor(0,0);
   display.println(F("Setting up WiFi..."));
-  display.display();
+  if (oledPresent) display.display();
 
   // --- WIFI CONFIGURATION ---
   // Don't write credentials to NVS flash: runtime WiFi setup is session-only
   // (see firmware/README.md), and passwords shouldn't persist silently.
   WiFi.persistent(false);
+  bootStep("WiFi init");
+#if XIAO_C6_RF_SWITCH
+  pinMode(XIAO_C6_RF_SWITCH_ENABLE_PIN, OUTPUT);
+  digitalWrite(XIAO_C6_RF_SWITCH_ENABLE_PIN, LOW);   // power the RF switch
+  pinMode(XIAO_C6_ANTENNA_SELECT_PIN, OUTPUT);
+  digitalWrite(XIAO_C6_ANTENNA_SELECT_PIN, LOW);     // built-in antenna
+#endif
 
   // Try to connect to network first if configured
   if (ENABLE_NETWORK_MODE && String(NETWORK_SSID).length() > 0) {
@@ -687,7 +764,14 @@ void setup() {
   }
   
   // --- ACCESS POINT CONFIGURATION ---
+#if LIMIT_WIFI_TX_POWER
+  WiFi.setTxPower(WIFI_TX_POWER_LEVEL);
+#endif
+  bootStep("Starting access point");
   WiFi.softAP(AP_SSID, AP_PASS);
+#if LIMIT_WIFI_TX_POWER
+  WiFi.setTxPower(WIFI_TX_POWER_LEVEL);
+#endif
   IPAddress myIP = WiFi.softAPIP();
   
   Serial.print("AP Created. IP: ");
@@ -707,6 +791,7 @@ void setup() {
   showingWifiInfo = false;
 
   // Start DNS Server for Captive Portal
+  bootStep("DNS + web server init");
   // This redirects ALL domain requests to the ESP32's IP
   dnsServer.start(DNS_PORT, "*", myIP);
 
@@ -732,17 +817,15 @@ void setup() {
   
   server.begin();
 
-  // PWM Init
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  
-  for (int i = 0; i < 8; i++) {
-    servos[i].setPeriodHertz(50);
-    // Map 0-180 to approx 732-2929us
-    servos[i].attach(servoPins[i], 732, 2929);
+  // PCA9685 Init (servos stay unpowered until the first command)
+  bootStep("PCA9685 init");
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  if (Wire.endTransmission() != 0) {
+    Serial.println(F("PCA9685 not found on I2C bus - check SDA/SCL wiring and address."));
   }
+  pwm.begin();
+  pwm.setOscillatorFrequency(27000000);
+  pwm.setPWMFreq(SERVO_PWM_FREQ);
   delay(10);
   
   // Show rest face on startup without moving motors
@@ -889,7 +972,7 @@ void loop() {
 void updateFaceBitmap(const unsigned char* bitmap) {
   display.clearDisplay();
   display.drawBitmap(0, 0, bitmap, 128, 64, SSD1306_WHITE);
-  display.display();
+  if (oledPresent) display.display();
 }
 
 uint8_t countFrames(const unsigned char* const* frames, uint8_t maxFrames) {
@@ -1053,7 +1136,8 @@ void updateIdleBlink() {
 void setServoAngle(uint8_t channel, int angle) { 
   if (channel < 8) {
     int adjustedAngle = constrain(angle + servoSubtrim[channel], 0, 180);
-    servos[channel].write(adjustedAngle);
+    uint16_t us = map(adjustedAngle, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+    pwm.writeMicroseconds(servoChannels[channel], us);
     delayWithFace(motorCurrentDelay);
   }
 }
@@ -1128,7 +1212,7 @@ void updateWifiInfoScroll() {
     display.print(wifiInfoText);
     display.setTextWrap(true);
     
-    display.display();
+    if (oledPresent) display.display();
     
     // Advance scroll position
     wifiScrollPos += 2;

@@ -1,15 +1,29 @@
 #include <Arduino.h>
-#include <ESP32Servo.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
 
 // ======================================================================
 // --- CONFIGURATION ---
 // ======================================================================
 
-Servo servos[8];
+// I2C pins for ESP32-C6 + PCA9685 servo board
+#define I2C_SDA 1
+#define I2C_SCL 2
 
-// Motor Pin Mapping
-// Index: 0  1  2  3  4   5   6   7
-const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
+// PCA9685 servo driver (default address 0x40, no address jumpers bridged)
+#define PCA9685_I2C_ADDR 0x40
+#define SERVO_PWM_FREQ 50
+
+Adafruit_PWMServoDriver pwm(PCA9685_I2C_ADDR, Wire);
+
+// Motor index -> PCA9685 output channel
+// Index: 0  1  2  3  4  5  6  7
+const uint8_t servoChannels[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+bool servoActive[8] = {false};
+
+// Old direct-GPIO pin mappings (ESP32Servo builds, not used with PCA9685):
+// Lolin S2 Mini pins:
+// const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
 // Distro Board V3.2 (Current) pins — also old V3.1/V3.0 (non-functional/experimental):
 // const int servoPins[8] = {4, 5, 6, 7, 10, 11, 12, 13};
 // Distro Board V2 (Deprecated - Old Revision) pins:
@@ -41,13 +55,22 @@ void setup() {
   Serial.println("-----------------------------------");
   Serial.println("Status: Motors are currently OFF (Limp).");
 
-  // Allocate timers for ESP32Servo
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
+  // I2C + PCA9685 init
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  if (Wire.endTransmission() != 0) {
+    Serial.println("WARNING: PCA9685 not found on I2C bus - check SDA/SCL wiring and address.");
+  } else {
+    Serial.println("PCA9685 found.");
+  }
+  pwm.begin();
+  pwm.setOscillatorFrequency(27000000);
+  pwm.setPWMFreq(SERVO_PWM_FREQ);
 
-  // We do NOT attach motors here. They stay limp until a command is sent.
+  // Make sure every output is off. Motors stay limp until a command is sent.
+  for (int i = 0; i < 8; i++) {
+    pwm.setPWM(servoChannels[i], 0, 4096);  // 4096 = fully off
+  }
 }
 
 // ======================================================================
@@ -109,13 +132,9 @@ void moveMotor(int id, int angle) {
     return;
   }
 
-  // If servo isn't attached yet (powered off), attach it now
-  if (!servos[id].attached()) {
-    servos[id].setPeriodHertz(50);
-    servos[id].attach(servoPins[id], MIN_PULSE, MAX_PULSE);
-  }
-
-  servos[id].write(angle);
+  uint16_t us = map(angle, 0, 180, MIN_PULSE, MAX_PULSE);
+  pwm.writeMicroseconds(servoChannels[id], us);
+  servoActive[id] = true;
   
   Serial.print("OK: Motor ");
   Serial.print(id);
@@ -134,8 +153,9 @@ void moveAll(int angle) {
 void stopMotors() {
   Serial.println("Stopping (Detaching) all motors...");
   for (int i = 0; i < 8; i++) {
-    if (servos[i].attached()) {
-      servos[i].detach();
+    if (servoActive[i]) {
+      pwm.setPWM(servoChannels[i], 0, 4096);  // stop pulses -> servo goes limp
+      servoActive[i] = false;
     }
   }
   Serial.println("Motors are now OFF.");
