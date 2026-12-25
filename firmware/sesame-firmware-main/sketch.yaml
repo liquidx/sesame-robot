@@ -1,0 +1,5 @@
+# Used by arduino-cli when --fqbn is omitted.
+# Huge APP partition: 3MB app / 1MB SPIFFS, no OTA. The firmware uses neither
+# OTA nor SPIFFS, and the default 1.2MB app partition is ~97% full.
+# In the Arduino IDE, pick Tools > Partition Scheme > "Huge APP (3MB No OTA/1MB SPIFFS)".
+default_fqbn: esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app

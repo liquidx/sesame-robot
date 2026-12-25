@@ -57,12 +57,29 @@ void setup() {
 
   // I2C + PCA9685 init
   Wire.begin(I2C_SDA, I2C_SCL);
-  Wire.beginTransmission(PCA9685_I2C_ADDR);
-  if (Wire.endTransmission() != 0) {
-    Serial.println("WARNING: PCA9685 not found on I2C bus - check SDA/SCL wiring and address.");
-  } else {
-    Serial.println("PCA9685 found.");
+
+  // The PCA9685 may be powered from the external supply, which can come up
+  // after the XIAO. Keep polling until it answers; the tester is useless
+  // without it.
+  uint32_t start = millis();
+  uint32_t lastMsg = 0;
+  while (!pcaPresent()) {
+    if (millis() - lastMsg >= 2000) {
+      Serial.println("Waiting for PCA9685 on I2C bus (is external power on? SDA/SCL wiring?)...");
+      lastMsg = millis();
+    }
+    delay(100);
   }
+  Serial.printf("PCA9685 found after %lu ms.\n", millis() - start);
+  initPCA();
+}
+
+bool pcaPresent() {
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  return Wire.endTransmission() == 0;
+}
+
+void initPCA() {
   pwm.begin();
   pwm.setOscillatorFrequency(27000000);
   pwm.setPWMFreq(SERVO_PWM_FREQ);
@@ -70,6 +87,34 @@ void setup() {
   // Make sure every output is off. Motors stay limp until a command is sent.
   for (int i = 0; i < 8; i++) {
     pwm.setPWM(servoChannels[i], 0, 4096);  // 4096 = fully off
+    servoActive[i] = false;
+  }
+}
+
+// Read the PCA9685 MODE1 register. After a power-on reset the chip comes up
+// with the SLEEP bit (0x10) set and the oscillator off, so all outputs stop.
+// Returns -1 if the chip doesn't answer.
+int readMode1() {
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  Wire.write((uint8_t)0x00);
+  if (Wire.endTransmission() != 0) return -1;
+  if (Wire.requestFrom((uint8_t)PCA9685_I2C_ADDR, (uint8_t)1) != 1) return -1;
+  return Wire.read();
+}
+
+// Called before and after each command. Detects a PCA9685 that disappeared or
+// reset (e.g. its supply browned out when the servos pulled current) and
+// re-initialises it so testing can continue.
+void checkPCA(const char *when) {
+  int mode1 = readMode1();
+  if (mode1 < 0) {
+    Serial.printf("!! PCA9685 not responding %s - its supply probably dropped out.\n", when);
+    return;
+  }
+  if (mode1 & 0x10) {
+    Serial.printf("!! PCA9685 was reset %s (MODE1=0x%02X) - power brownout. Re-initialising; motors are limp.\n",
+                  when, mode1);
+    initPCA();
   }
 }
 
@@ -83,6 +128,8 @@ void loop() {
     input.trim(); // Remove whitespace/newlines
 
     if (input.length() == 0) return;
+
+    checkPCA("before command");
 
     // --- Check for STOP command ---
     if (input.equalsIgnoreCase("stop")) {
@@ -105,6 +152,10 @@ void loop() {
       // Check if command is "all" or a motor ID
       if (cmd.equalsIgnoreCase("all")) {
         moveAll(angle);
+        // Give the servos time to draw their startup surge, then see whether
+        // the PCA9685 survived it.
+        delay(500);
+        checkPCA("after moving all motors");
       } else {
         // Assume it's a number
         int motorId = cmd.toInt();

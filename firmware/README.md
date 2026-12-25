@@ -106,6 +106,62 @@ This document provides technical information on the firmware architecture, contr
    - **If using AP mode only**: Connect to the "Sesame-Controller-BETA" WiFi network (password: `12345678`) and navigate to any website
    - **If using network mode**: Look for the "Connected to network!" message in Serial Monitor, then access via `http://sesame-robot.local` or the displayed IP address
 
+### Flashing from the Command Line (arduino-cli)
+
+These steps use [arduino-cli](https://arduino.github.io/arduino-cli/) instead of the Arduino IDE. The examples target the **XIAO ESP32-C6 + PCA9685** build. If you've already installed the board package and libraries in the Arduino IDE, the CLI shares them, so you can skip the setup.
+
+**One-time setup** (macOS shown; see the arduino-cli docs for other platforms):
+
+```bash
+brew install arduino-cli
+arduino-cli config init
+arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index
+arduino-cli core install esp32:esp32
+arduino-cli lib install "Adafruit PWM Servo Driver Library" "Adafruit SSD1306" "Adafruit GFX Library"
+```
+
+**Find the board's serial port:**
+
+```bash
+arduino-cli board list   # e.g. /dev/cu.usbmodem1101 on macOS
+```
+
+**Compile and upload the main firmware** (run from `firmware/sesame-firmware-main`):
+
+```bash
+arduino-cli compile .
+arduino-cli upload -p /dev/cu.usbmodemXXXX .
+```
+
+`sketch.yaml` in that folder supplies the board and the **Huge APP** partition scheme (3MB app, no OTA), so `--fqbn` isn't needed. The firmware doesn't fit in the default 1.2MB app partition with much room to spare. If you build in the Arduino IDE instead, select **Tools → Partition Scheme → "Huge APP (3MB No OTA/1MB SPIFFS)"**.
+
+**Debugging sketches** don't have a `sketch.yaml`, so pass the board explicitly (run from `firmware/`):
+
+```bash
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32C6 debugging-firmware/sesame-motor-tester
+arduino-cli upload  --fqbn esp32:esp32:XIAO_ESP32C6 -p /dev/cu.usbmodemXXXX debugging-firmware/sesame-motor-tester
+```
+
+**Watch the serial output (debug messages):**
+
+```bash
+arduino-cli monitor -p /dev/cu.usbmodemXXXX -c baudrate=115200
+```
+
+Exit with **Ctrl-C**. Text you type is sent to the board, which is how you send commands to the motor tester (e.g. `all,90`).
+
+**Upload, then start the monitor in one step:**
+
+```bash
+arduino-cli upload -p /dev/cu.usbmodemXXXX . && arduino-cli monitor -p /dev/cu.usbmodemXXXX -c baudrate=115200
+```
+
+Tips:
+- **Close the monitor before uploading.** Only one program can hold the port, so an open monitor (or the Arduino IDE's Serial Monitor) makes the upload fail with "port busy".
+- **To see boot messages from power-on,** start the monitor and then press the board's reset button. With `BOOT_DEBUG` enabled, the firmware waits `BOOT_DEBUG_DELAY_MS` (3 s) before printing, which gives the monitor time to connect.
+- **If the monitor closes on its own,** the board probably reset (for example from a brownout) and its USB serial port briefly disappeared. Run the monitor command again.
+
 ### Troubleshooting
 
 - **Linux USB Permissions**: If your port isn't showing up or you get "Permission Denied", you likely need to add your user to the `dialout` group: `sudo usermod -a -G dialout $USER`. Log out and back in for changes to take effect.

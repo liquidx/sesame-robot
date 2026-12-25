@@ -705,6 +705,110 @@ void bootStep(const char* msg) {
 #endif
 }
 
+// --- I2C bring-up ---
+// Two things can make the OLED and PCA9685 invisible at boot:
+//  1. They're powered from the external supply, which can come up after the
+//     XIAO (e.g. running on USB). Fix: keep retrying for a while.
+//  2. The ESP32 reset in the middle of an I2C transfer (upload, reset button,
+//     brownout). The slave is still mid-byte and holds SDA low forever, so the
+//     whole bus looks dead. Fix: clock SCL until the slave lets go, then send
+//     a STOP (standard I2C bus-clear, UM10204 sec. 3.1.16).
+// Each retry therefore tears the Wire driver down, clears the bus, and
+// restarts it, so a driver left in an error state is reset too.
+#define I2C_DEVICE_WAIT_MS 8000
+
+bool pcaFound = false;
+int i2cIdleSDA = -1, i2cIdleSCL = -1;  // line levels seen before the last restart
+// Whether each line stays HIGH against the internal pull-DOWN, i.e. a real
+// external pull-up (and a powered device board) is attached.
+int i2cPullupSDA = -1, i2cPullupSCL = -1;
+bool i2cBeginOk = false;
+
+bool i2cDevicePresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+// Open-drain emulation: drive LOW, or release and let the pull-ups win.
+static void i2cLineLow(int pin)     { pinMode(pin, OUTPUT); digitalWrite(pin, LOW); }
+static void i2cLineRelease(int pin) { pinMode(pin, INPUT_PULLUP); }
+
+void i2cBusClear() {
+  // External pull-up check: the ~45k internal pull-down loses to a real
+  // 2-10k pull-up, but wins on a floating (unconnected/unpowered) line.
+  pinMode(I2C_SDA, INPUT_PULLDOWN);
+  pinMode(I2C_SCL, INPUT_PULLDOWN);
+  delay(2);  // same settle time as the i2c-bus-doctor sketch
+  i2cPullupSDA = digitalRead(I2C_SDA);
+  i2cPullupSCL = digitalRead(I2C_SCL);
+
+  i2cLineRelease(I2C_SDA);
+  i2cLineRelease(I2C_SCL);
+  delay(2);
+  i2cIdleSDA = digitalRead(I2C_SDA);
+  i2cIdleSCL = digitalRead(I2C_SCL);
+  if (i2cIdleSDA == HIGH && i2cIdleSCL == HIGH) return;  // bus idle, nothing to do
+
+  // Up to 9 clocks shifts out whatever byte/ACK the slave thinks it's sending.
+  for (int i = 0; i < 9 && digitalRead(I2C_SDA) == LOW; i++) {
+    i2cLineLow(I2C_SCL);
+    delayMicroseconds(5);
+    i2cLineRelease(I2C_SCL);
+    delayMicroseconds(5);
+  }
+  // STOP condition: SDA rises while SCL is high.
+  i2cLineLow(I2C_SCL);
+  delayMicroseconds(5);
+  i2cLineLow(I2C_SDA);
+  delayMicroseconds(5);
+  i2cLineRelease(I2C_SCL);
+  delayMicroseconds(5);
+  i2cLineRelease(I2C_SDA);
+  delayMicroseconds(5);
+}
+
+void i2cRestart() {
+  Wire.end();
+  i2cBusClear();
+  i2cBeginOk = Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setTimeOut(50);
+}
+
+// Brings up the bus and looks for both devices, retrying until both answer or
+// I2C_DEVICE_WAIT_MS passes. Sets oledPresent and pcaFound.
+void detectI2CDevices() {
+  uint32_t start = millis();
+  uint32_t lastMsg = 0;
+  int attempts = 0;
+  while (true) {
+    // Like the i2c-bus-doctor sketch: start the driver once and keep probing
+    // with it. Only tear it down (and clear the bus) every ~1 s if nothing
+    // has answered, rather than on every attempt.
+    if (attempts % 5 == 0) i2cRestart();
+    attempts++;
+    oledPresent = i2cDevicePresent(OLED_I2C_ADDR);
+    pcaFound = i2cDevicePresent(PCA9685_I2C_ADDR);
+    if (oledPresent && pcaFound) break;
+    if (millis() - start >= I2C_DEVICE_WAIT_MS) break;
+    if (millis() - lastMsg >= 1000) {
+      const char *hint = "";
+      if (!i2cBeginOk) hint = " (Wire.begin FAILED)";
+      else if (i2cIdleSDA == LOW || i2cIdleSCL == LOW) hint = " (line held LOW: stuck slave or device unpowered)";
+      else if (i2cPullupSDA == LOW || i2cPullupSCL == LOW)
+        hint = " (no external pull-up: device board unpowered or wire not connected)";
+      Serial.printf("I2C: OLED %s, PCA9685 %s | idle SDA=%d SCL=%d | ext pull-up SDA=%d SCL=%d | begin=%s%s - retrying...\n",
+                    oledPresent ? "ok" : "missing", pcaFound ? "ok" : "missing",
+                    i2cIdleSDA, i2cIdleSCL, i2cPullupSDA, i2cPullupSCL,
+                    i2cBeginOk ? "ok" : "FAIL", hint);
+      lastMsg = millis();
+    }
+    delay(200);
+  }
+  Serial.printf("I2C: OLED %s, PCA9685 %s after %d attempt(s), %lu ms.\n",
+                oledPresent ? "found" : "NOT found", pcaFound ? "found" : "NOT found",
+                attempts, millis() - start);
+}
+
 void setup() {
   Serial.begin(115200);
 #if BOOT_DEBUG
@@ -719,12 +823,10 @@ void setup() {
   
   // I2C Init for ESP32
   bootStep("I2C init");
-  Wire.begin(I2C_SDA, I2C_SCL);
+  detectI2CDevices();
 
   // OLED Init (shares the I2C bus with the PCA9685)
   bootStep("OLED init");
-  Wire.beginTransmission(OLED_I2C_ADDR);
-  oledPresent = (Wire.endTransmission() == 0);
   if (!oledPresent) {
     Serial.println(F("OLED not found on I2C bus - running without a display."));
   }
@@ -819,8 +921,8 @@ void setup() {
 
   // PCA9685 Init (servos stay unpowered until the first command)
   bootStep("PCA9685 init");
-  Wire.beginTransmission(PCA9685_I2C_ADDR);
-  if (Wire.endTransmission() != 0) {
+  // Presence was already established (with retries) by detectI2CDevices().
+  if (!pcaFound) {
     Serial.println(F("PCA9685 not found on I2C bus - check SDA/SCL wiring and address."));
   }
   pwm.begin();
